@@ -84,6 +84,79 @@ public static unsafe class GotHook
         }
     }
 
+
+    /// <summary>
+    /// Unity hay không import eglSwapBuffers qua PLT mà tự dlsym/eglGetProcAddress rồi cất con trỏ
+    /// vào bảng hàm trong .data/.bss. Hàm này quét vùng ghi được của <paramref name="libName"/>
+    /// (và .bss liền sau nó) tìm đúng con trỏ <paramref name="target"/> rồi thay bằng
+    /// <paramref name="detour"/>. Không patch code của hàm gốc => không chồng với inline hook khác.
+    /// </summary>
+    public static bool TryHookPointers(string libName, nint target, nint detour, out int count)
+    {
+        count = 0;
+        try
+        {
+            foreach (var (start, end) in GetWritableRegions(libName))
+            {
+                for (var a = (start + 7) & ~7L; a + 8 <= end; a += 8)
+                {
+                    var p = (nint*)a;
+                    if (*p != target) continue;
+                    *p = detour;
+                    count++;
+                }
+            }
+
+            Logger.Info(nameof(GotHook), $"pointer scan {libName}: replaced {count} pointer(s) to 0x{target:X}");
+            return count > 0;
+        }
+        catch (Exception ex)
+        {
+            Logger.Error(nameof(GotHook), $"TryHookPointers failed: {ex}");
+            return false;
+        }
+    }
+
+    private static List<(long Start, long End)> GetWritableRegions(string libName)
+    {
+        var result = new List<(long, long)>();
+        var suffix = "/" + libName;
+        var inLib = false;
+        long lastEnd = 0;
+
+        foreach (var line in File.ReadLines("/proc/self/maps"))
+        {
+            var parts = line.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+            if (parts.Length < 2) continue;
+            var dash = parts[0].IndexOf('-');
+            if (dash < 0) continue;
+            if (!long.TryParse(parts[0].AsSpan(0, dash), NumberStyles.HexNumber, null, out var start)) continue;
+            if (!long.TryParse(parts[0].AsSpan(dash + 1), NumberStyles.HexNumber, null, out var end)) continue;
+
+            var writable = parts[1].Length >= 2 && parts[1][0] == 'r' && parts[1][1] == 'w';
+            var path = parts.Length >= 6 ? parts[5] : string.Empty;
+
+            if (path.EndsWith(suffix, StringComparison.Ordinal))
+            {
+                inLib = true;
+                lastEnd = end;
+                if (writable) result.Add((start, end));
+            }
+            else if (inLib && start == lastEnd && writable &&
+                     (path.Length == 0 || path.StartsWith("[anon:.bss", StringComparison.Ordinal)))
+            {
+                // .bss của lib: mapping ẩn danh liền kề ngay sau
+                lastEnd = end;
+                result.Add((start, end));
+            }
+            else
+            {
+                inLib = false;
+            }
+        }
+        return result;
+    }
+
     private static List<nint> FindSlots(nint baseAddr, string symbol)
     {
         var result = new List<nint>();
