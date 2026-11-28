@@ -81,9 +81,9 @@ public sealed unsafe class ImGuiEGLRenderer : IImGuiRenderer
         // Chỉ khi GOT thất bại mới rơi về inline hook cũ.
         if (!TryInstallGotHook())
         {
-            Logger.Warn(nameof(ImGuiEGLRenderer), "GOT hook unavailable, falling back to inline hook");
-            EglHooks.InstallHooks();
-            EglHooks.OnEglSwapBuffers = OnSwapBuffers;
+            Logger.Warn(nameof(ImGuiEGLRenderer),
+                "GOT hook unavailable, falling back to inline hook (installed AFTER Mod_Menu)");
+            InstallInlineAfterOtherHooker();
         }
 
 
@@ -128,6 +128,75 @@ public sealed unsafe class ImGuiEGLRenderer : IImGuiRenderer
         }
 
         return false;
+    }
+
+    /// <summary>
+    /// Chờ lib khác (Mod_Menu) inline-hook eglSwapBuffers xong rồi mới hook, để ModManager luôn
+    /// nằm ngoài cùng và không bị hook đè lên giữa chừng. Phát hiện bằng cách so sánh 16 byte đầu
+    /// của hàm với bản chụp lúc khởi động. Quá 90 giây không thấy ai hook thì vẫn tự cài.
+    /// </summary>
+    private static void InstallInlineAfterOtherHooker()
+    {
+        var target = HookHelper.GetFunction("libEGL.so", "eglSwapBuffers");
+        if (target == IntPtr.Zero)
+        {
+            EglHooks.InstallHooks();
+            EglHooks.OnEglSwapBuffers = OnSwapBuffers;
+            return;
+        }
+
+        var snapshot = ReadPrologue(target);
+        Task.Run(async () =>
+        {
+            try
+            {
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                var otherHooked = false;
+                while (sw.Elapsed < TimeSpan.FromSeconds(90))
+                {
+                    if (!ReadPrologue(target).AsSpan().SequenceEqual(snapshot))
+                    {
+                        otherHooked = true;
+                        break;
+                    }
+                    await Task.Delay(100);
+                }
+
+                // Cho bên kia ghi xong trampoline/cache flush trước khi ta đọc lại prologue.
+                if (otherHooked)
+                    await Task.Delay(1500);
+
+                Logger.Info(nameof(ImGuiEGLRenderer),
+                    otherHooked
+                        ? "other hook detected on eglSwapBuffers, installing ours on top"
+                        : "no other hook detected within 90s, installing ours");
+
+                // Ưu tiên hook chain-safe của libmodmanager.so (hoán literal của hook trước đó,
+                // không relocate lệnh đã bị patch). Thiếu export / thất bại thì dùng Dobby thường.
+                var detour = (IntPtr)(delegate* unmanaged[Cdecl]<IntPtr, IntPtr, int>)&GotEglSwapBuffers;
+                if (otherHooked && Dobby.TryHookChainSafe(target, detour, out var chainOrig, out var swapped))
+                {
+                    s_gotOriginal = (delegate* unmanaged[Cdecl]<IntPtr, IntPtr, int>)chainOrig;
+                    Logger.Info(nameof(ImGuiEGLRenderer),
+                        $"chain-safe hook installed (literal swapped={swapped}) original=0x{chainOrig:X}");
+                    return;
+                }
+
+                EglHooks.InstallHooks();
+                EglHooks.OnEglSwapBuffers = OnSwapBuffers;
+            }
+            catch (Exception ex)
+            {
+                Logger.Error(nameof(ImGuiEGLRenderer), $"delayed inline hook failed: {ex}");
+            }
+        });
+    }
+
+    private static byte[] ReadPrologue(IntPtr address)
+    {
+        var buf = new byte[16];
+        Marshal.Copy(address, buf, 0, buf.Length);
+        return buf;
     }
 
     private static int CallOriginal(IntPtr display, IntPtr surface)
