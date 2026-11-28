@@ -1,5 +1,4 @@
 using System.Numerics;
-using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using ImGuiNET;
 using OpenTK.Graphics.Egl;
@@ -77,19 +76,12 @@ public sealed unsafe class ImGuiEGLRenderer : IImGuiRenderer
     {
         HookHelper.Instance = new DobbyHook();
 
-        // 优先用 GOT hook：只改 libunity.so 里的 eglSwapBuffers 导入槽，
-        // 不改 libEGL 函数体，不会与 Mod_Menu 对同一函数的 inline hook 互相覆盖。
-        IntPtr detour = (IntPtr)(delegate* unmanaged[Cdecl]<IntPtr, IntPtr, int>)&GotSwapDetour;
-        if (GotHook.TryHook("libunity.so", "eglSwapBuffers", detour,
-                out var orig, out var patched, out var err))
+        // Ưu tiên GOT hook trên libunity.so: không patch code của eglSwapBuffers trong libEGL
+        // nên không chồng lên inline hook của Mod_Menu (hay lib nào khác).
+        // Chỉ khi GOT thất bại mới rơi về inline hook cũ.
+        if (!TryInstallGotHook())
         {
-            s_gotOriginal = orig;
-            Logger.Info(nameof(ImGuiEGLRenderer),
-                $"GOT hook installed: libunity.so eglSwapBuffers slots={patched} original=0x{orig:X}");
-        }
-        else
-        {
-            Logger.Warn(nameof(ImGuiEGLRenderer), $"GOT hook failed ({err}); falling back to inline hook");
+            Logger.Warn(nameof(ImGuiEGLRenderer), "GOT hook unavailable, falling back to inline hook");
             EglHooks.InstallHooks();
             EglHooks.OnEglSwapBuffers = OnSwapBuffers;
         }
@@ -105,95 +97,61 @@ public sealed unsafe class ImGuiEGLRenderer : IImGuiRenderer
         return true;
     }
 
-    // ── GOT hook 入口 / 原函数调用 ──
-    private static IntPtr s_gotOriginal;
+    // ─── GOT hook ───────────────────────────────────────
+    private static delegate* unmanaged[Cdecl]<IntPtr, IntPtr, int> s_gotOriginal;
 
-    [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
-    private static int GotSwapDetour(IntPtr display, IntPtr surface) => OnSwapBuffers(display, surface);
+    [ThreadStatic] private static bool t_inSwapHook;
+
+    [UnmanagedCallersOnly(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static int GotEglSwapBuffers(IntPtr display, IntPtr surface) => OnSwapBuffers(display, surface);
+
+    private static bool TryInstallGotHook()
+    {
+        var detour = (IntPtr)(delegate* unmanaged[Cdecl]<IntPtr, IntPtr, int>)&GotEglSwapBuffers;
+        if (!GotHook.TryHook("libunity.so", "eglSwapBuffers", detour, out var original))
+            return false;
+        s_gotOriginal = (delegate* unmanaged[Cdecl]<IntPtr, IntPtr, int>)original;
+        return true;
+    }
 
     private static int CallOriginal(IntPtr display, IntPtr surface)
-    {
-        if (s_gotOriginal != IntPtr.Zero)
-            return ((delegate* unmanaged[Cdecl]<IntPtr, IntPtr, int>)s_gotOriginal)(display, surface);
-        return EglHooks.HookEglSwapBuffersOriginal(display, surface);
-    }
-
-    // ── 防护状态：只在 Unity 渲染线程 + 初始化时的 EGL context 上绘制 ──
-    [ThreadStatic] private static bool t_inHook;   // 防重入（hook 链回调到自己）
-    private IntPtr _ctx;                            // 初始化时的 EGL context
-    private int _renderThread = -1;                 // 初始化时的托管线程 id
-    private static int s_diagCount;                 // 诊断日志限流
-    private static long s_frame;                    // 帧计数（心跳日志用）
-    private static int s_dbgMode;                   // 0=正常 1=直通 2=只构建不绘制
-
-    /// <summary>调试开关：在 /sdcard/ModManager/ 下放空文件即可切换，无需重新编译。</summary>
-    private static int ReadDbgMode()
-    {
-        const string dir = "/storage/emulated/0/ModManager/";
-        try
-        {
-            if (File.Exists(dir + "dbg_passthrough")) return 1; // 仅调用原函数
-            if (File.Exists(dir + "dbg_norender")) return 2;    // 构建 ImGui 帧但不 RenderDrawData
-        }
-        catch { }
-        return 0;
-    }
+        => s_gotOriginal != null
+            ? s_gotOriginal(display, surface)
+            : EglHooks.HookEglSwapBuffersOriginal(display, surface);
 
     public static int OnSwapBuffers(IntPtr display, IntPtr surface)
     {
-        var self = s_instance!;
-
-        // 1) 重入保护：hook 链（例如另一个 mod 也 hook 了 eglSwapBuffers）回调到本函数时直接放行
-        if (t_inHook)
+        // Chặn đệ quy: nếu chuỗi hook (của lib khác) gọi ngược lại vào đây thì chỉ chuyển tiếp.
+        if (t_inSwapHook)
             return CallOriginal(display, surface);
 
-        t_inHook = true;
+        t_inSwapHook = true;
         try
         {
-            var ctx = Egl.GetCurrentContext();
-            var tid = Environment.CurrentManagedThreadId;
+            return OnSwapBuffersCore(display, surface);
+        }
+        finally
+        {
+            t_inSwapHook = false;
+        }
+    }
 
-            // 心跳：每 120 帧一条。若某时刻之后心跳不再出现，说明 hook 链被切断（本函数不再被调用）
-            s_frame++;
-            if (s_frame % 120 == 1)
-            {
-                s_dbgMode = ReadDbgMode();
-                Logger.Info(nameof(ImGuiEGLRenderer),
-                    $"heartbeat frames={s_frame} tid={tid} ctx=0x{ctx:X} mode={s_dbgMode}");
-            }
-            if (s_dbgMode == 1)
-                return CallOriginal(display, surface);
-
-            if (s_diagCount < 6)
-            {
-                s_diagCount++;
-                Logger.Info(nameof(ImGuiEGLRenderer),
-                    $"swap #{s_diagCount} tid={tid} ctx=0x{ctx:X} surface=0x{surface:X} init={self._initialized}");
-            }
-
-            // 2) 没有当前 context（例如 Chromium/WebView 的非 GL 线程）→ 不碰 GL
-            if (ctx == IntPtr.Zero)
-                return CallOriginal(display, surface);
-
-            // 3) 已初始化后：只允许同一线程绘制；其它线程（WebView 等）一律放行
-            if (self._initialized && tid != self._renderThread)
-                return CallOriginal(display, surface);
-
-            // 4) 同一线程但 context 变了（Unity 重建 GL context）→ 重建 backend 的 GL 资源
-            if (self._initialized && ctx != self._ctx)
-            {
-                Logger.Warn(nameof(ImGuiEGLRenderer),
-                    $"EGL context changed 0x{self._ctx:X} -> 0x{ctx:X}, recreating GL objects");
-                ImGuiImplOpenGL3.Shutdown();
-                ImGuiImplOpenGL3.Init();
-                self._ctx = ctx;
-            }
-
+    private static int OnSwapBuffersCore(IntPtr display, IntPtr surface)
+    {
+        var self = s_instance!;
+        try
+        {
+            // 检查 surface 是否仍然有效
             Egl.GetError(); // 清除之前的错误
 
+            // 使用 EGL 查询 surface 尺寸
             if (!Egl.QuerySurface(display, surface, Egl.WIDTH, out var width) ||
-                !Egl.QuerySurface(display, surface, Egl.HEIGHT, out var height) ||
-                width <= 0 || height <= 0)
+                !Egl.QuerySurface(display, surface, Egl.HEIGHT, out var height))
+            {
+                return CallOriginal(display, surface);
+            }
+
+            if (width <= 0 || height <= 0)
             {
                 return CallOriginal(display, surface);
             }
@@ -201,12 +159,9 @@ public sealed unsafe class ImGuiEGLRenderer : IImGuiRenderer
             if (!self._initialized)
             {
                 self.InitImGui(display, surface);
-                if (!self._initialized)
-                    return CallOriginal(display, surface);
-                self._ctx = ctx;
-                self._renderThread = tid;
             }
 
+            // 使用官方 backend 的 NewFrame
             ImGuiImplOpenGL3.NewFrame();
             ImGuiImplAndroid.NewFrame();
 
@@ -217,26 +172,25 @@ public sealed unsafe class ImGuiEGLRenderer : IImGuiRenderer
             ImGuiInputHandler.ApplyTouchScroll();
             ImGui.NewFrame();
 
+            // 构建 UI
             self.BuildUI();
             ImGuiInputHandler.UpdateTouchScrollState();
             ImGuiInputHandler.UpdateIme();
             StArray.ModManager.Android.Native.AndroidJavaInputBridge.UpdateCaptureState();
-
+            // 渲染
             ImGui.Render();
-            if (s_dbgMode != 2)
-                ImGuiImplOpenGL3.RenderDrawData((IntPtr)ImGui.GetDrawData().NativePtr);
+            ImGuiImplOpenGL3.RenderDrawData((IntPtr)ImGui.GetDrawData().NativePtr);
 
+            // 渲染后检查 surface 是否已被废弃
             var err = Egl.GetError();
             if (err != ErrorCode.SUCCESS)
+            {
                 Logger.Warn(nameof(ImGuiEGLRenderer), $"EGL error after render: 0x{err:X}");
+            }
         }
         catch (Exception ex)
         {
             Logger.Error(nameof(ImGuiEGLRenderer), $"OnSwapBuffers error: {ex}");
-        }
-        finally
-        {
-            t_inHook = false;
         }
 
         return CallOriginal(display, surface);
