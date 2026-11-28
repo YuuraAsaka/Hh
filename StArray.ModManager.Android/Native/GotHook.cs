@@ -1,25 +1,21 @@
 using System.Globalization;
 using System.Runtime.InteropServices;
+using StArray.ModManager.Manager;
 
 namespace StArray.ModManager.Android.Native;
 
 /// <summary>
-/// GOT/PLT hook（arm64）：只改写“导入方”库（例如 libunity.so）里指向目标符号的指针，
-/// 不修改 libEGL.so 的函数体，因此不会和别的模组对同一函数的 inline hook 互相覆盖，
-/// 与安装先后顺序也无关。
+/// GOT/PLT hook: ghi đè slot import (vd. eglSwapBuffers) trong libunity.so thay vì
+/// inline-patch chính hàm trong libEGL.so. Không đụng vào code của hàm gốc nên không
+/// "chồng hook" với các lib khác (Mod_Menu...) đang inline-hook cùng hàm đó, và nếu ai đó
+/// đã GOT-hook slot này trước thì ta lưu lại con trỏ cũ làm original => chuỗi vẫn đúng.
+/// Đọc symbol qua PT_DYNAMIC nên hoạt động cả khi lib bị strip section header.
 /// </summary>
-internal static unsafe class GotHook
+public static unsafe class GotHook
 {
-    [DllImport("libc", EntryPoint = "mprotect")]
-    private static extern int mprotect(IntPtr addr, UIntPtr len, int prot);
-
-    private const int PROT_READ = 1;
-    private const int PROT_WRITE = 2;
-
     private const uint PT_LOAD = 1;
     private const uint PT_DYNAMIC = 2;
 
-    private const long DT_NULL = 0;
     private const long DT_PLTRELSZ = 2;
     private const long DT_STRTAB = 5;
     private const long DT_SYMTAB = 6;
@@ -31,134 +27,213 @@ internal static unsafe class GotHook
     private const uint R_AARCH64_GLOB_DAT = 1025;
     private const uint R_AARCH64_JUMP_SLOT = 1026;
 
+    private const int PROT_READ = 1;
+    private const int PROT_WRITE = 2;
+    private const int PROT_EXEC = 4;
+
+    [DllImport("libc", EntryPoint = "mprotect")]
+    private static extern int mprotect(nint addr, nuint len, int prot);
+
     /// <summary>
-    /// 把 <paramref name="libName"/> 中所有指向 <paramref name="symbol"/> 的 GOT 槽改成 <paramref name="detour"/>。
-    /// 成功时 <paramref name="original"/> 为改写前的目标地址（可直接调用）。
+    /// Thay slot import <paramref name="symbol"/> của <paramref name="libName"/> bằng <paramref name="detour"/>.
+    /// <paramref name="original"/> là giá trị slot trước khi ghi đè (hàm cần gọi tiếp).
     /// </summary>
-    public static bool TryHook(string libName, string symbol, IntPtr detour,
-        out IntPtr original, out int patched, out string error)
+    public static bool TryHook(string libName, string symbol, nint detour, out nint original)
     {
-        original = IntPtr.Zero;
-        patched = 0;
-        error = "";
+        original = nint.Zero;
         try
         {
-            ulong baseAddr = FindBase(libName);
-            if (baseAddr == 0) { error = $"{libName} not mapped"; return false; }
-
-            byte* ehdr = (byte*)baseAddr;
-            if (ehdr[0] != 0x7F || ehdr[1] != (byte)'E' || ehdr[2] != (byte)'L' || ehdr[3] != (byte)'F')
-            { error = "bad ELF magic"; return false; }
-
-            ulong phoff = *(ulong*)(ehdr + 0x20);
-            ushort phentsize = *(ushort*)(ehdr + 0x36);
-            ushort phnum = *(ushort*)(ehdr + 0x38);
-
-            long bias = 0;
-            bool haveLoad = false;
-            ulong dynVaddr = 0;
-            for (int i = 0; i < phnum; i++)
+            if (!TryFindModule(libName, out var baseAddr))
             {
-                byte* ph = ehdr + (long)phoff + (long)i * phentsize;
-                uint type = *(uint*)ph;
-                ulong offset = *(ulong*)(ph + 0x08);
-                ulong vaddr = *(ulong*)(ph + 0x10);
-                if (type == PT_LOAD && !haveLoad && offset == 0)
-                {
-                    bias = (long)baseAddr - (long)vaddr;
-                    haveLoad = true;
-                }
-                else if (type == PT_DYNAMIC)
-                {
-                    dynVaddr = vaddr;
-                }
+                Logger.Warn(nameof(GotHook), $"{libName} not found in /proc/self/maps");
+                return false;
             }
-            if (!haveLoad || dynVaddr == 0) { error = "no PT_LOAD/PT_DYNAMIC"; return false; }
 
-            ulong strtab = 0, symtab = 0, jmprel = 0, rela = 0, pltrelsz = 0, relasz = 0;
-            for (long* dyn = (long*)(bias + (long)dynVaddr); dyn[0] != DT_NULL; dyn += 2)
+            var slots = FindSlots(baseAddr, symbol);
+            if (slots.Count == 0)
             {
-                ulong val = (ulong)dyn[1];
-                switch (dyn[0])
-                {
-                    case DT_STRTAB: strtab = val; break;
-                    case DT_SYMTAB: symtab = val; break;
-                    case DT_JMPREL: jmprel = val; break;
-                    case DT_PLTRELSZ: pltrelsz = val; break;
-                    case DT_RELA: rela = val; break;
-                    case DT_RELASZ: relasz = val; break;
-                }
+                Logger.Warn(nameof(GotHook), $"no import slot for {symbol} in {libName}");
+                return false;
             }
-            if (strtab == 0 || symtab == 0) { error = "no strtab/symtab"; return false; }
 
-            // 部分 linker 会在内存中把 d_ptr 改成绝对地址，部分保持 vaddr：两种都兼容
-            byte* Abs(ulong v) => (byte*)(v >= baseAddr ? v : (ulong)(bias + (long)v));
-
-            byte* str = Abs(strtab);
-            byte* sym = Abs(symtab);
-
-            var slots = new List<IntPtr>();
-            if (jmprel != 0 && pltrelsz != 0)
-                CollectSlots(Abs(jmprel), pltrelsz, sym, str, symbol, bias, slots);
-            if (rela != 0 && relasz != 0)
-                CollectSlots(Abs(rela), relasz, sym, str, symbol, bias, slots);
-
-            if (slots.Count == 0) { error = $"{symbol} not imported by {libName}"; return false; }
-
-            nuint pageSize = (nuint)Environment.SystemPageSize;
-            foreach (var slot in slots)
+            foreach (var slotAddr in slots)
             {
-                IntPtr page = (IntPtr)((nuint)slot & ~(pageSize - 1));
-                if (mprotect(page, (UIntPtr)pageSize, PROT_READ | PROT_WRITE) != 0)
-                { error = $"mprotect failed for slot 0x{slot:X}"; return false; }
+                var slot = (nint*)slotAddr;
+                var current = *slot;
+                if (current == nint.Zero || current == detour)
+                    continue;
 
-                IntPtr cur = *(IntPtr*)slot;
-                if (cur == detour) continue;               // 已经改过
-                if (original == IntPtr.Zero) original = cur;
-                *(IntPtr*)slot = detour;
-                patched++;
+                if (!WriteSlot(slotAddr, detour))
+                    return false;
+
+                if (original == nint.Zero)
+                    original = current;
             }
-            if (original == IntPtr.Zero) { error = "original is null"; return false; }
+
+            if (original == nint.Zero)
+                return false;
+
+            Logger.Info(nameof(GotHook),
+                $"{libName}!{symbol} slots={slots.Count} original=0x{original:X} detour=0x{detour:X}");
             return true;
         }
         catch (Exception ex)
         {
-            error = ex.ToString();
+            Logger.Error(nameof(GotHook), $"TryHook failed: {ex}");
             return false;
         }
     }
 
-    private static void CollectSlots(byte* table, ulong size, byte* symtab, byte* strtab,
-        string symbol, long bias, List<IntPtr> slots)
+    private static List<nint> FindSlots(nint baseAddr, string symbol)
     {
-        for (ulong off = 0; off + 24 <= size; off += 24)
-        {
-            ulong rOffset = *(ulong*)(table + off);
-            ulong rInfo = *(ulong*)(table + off + 8);
-            uint type = (uint)(rInfo & 0xFFFFFFFF);
-            uint symIdx = (uint)(rInfo >> 32);
-            if (symIdx == 0) continue;
-            if (type != R_AARCH64_JUMP_SLOT && type != R_AARCH64_GLOB_DAT && type != R_AARCH64_ABS64) continue;
+        var result = new List<nint>();
+        var b = (byte*)baseAddr;
 
-            uint nameOff = *(uint*)(symtab + (ulong)symIdx * 24);
-            string? name = Marshal.PtrToStringUTF8((IntPtr)(strtab + nameOff));
-            if (name == symbol)
-                slots.Add((IntPtr)(bias + (long)rOffset));
+        if (*(uint*)b != 0x464C457F || b[4] != 2) // "\x7FELF", ELFCLASS64
+            return result;
+
+        var phoff = *(ulong*)(b + 0x20);
+        var phentsize = *(ushort*)(b + 0x36);
+        var phnum = *(ushort*)(b + 0x38);
+
+        ulong dynVaddr = 0;
+        var hasDyn = false;
+        var minVaddr = ulong.MaxValue;
+
+        for (var i = 0; i < phnum; i++)
+        {
+            var ph = b + phoff + (ulong)(i * phentsize);
+            var type = *(uint*)ph;
+            var vaddr = *(ulong*)(ph + 16);
+            if (type == PT_LOAD && vaddr < minVaddr) minVaddr = vaddr;
+            if (type == PT_DYNAMIC) { dynVaddr = vaddr; hasDyn = true; }
         }
+
+        if (!hasDyn || minVaddr == ulong.MaxValue)
+            return result;
+
+        var bias = (long)baseAddr - (long)(minVaddr & ~0xFFFUL);
+
+        // Bionic không sửa d_ptr, glibc thì có -> nếu giá trị đã là địa chỉ tuyệt đối thì giữ nguyên.
+        nint Abs(ulong v) => v >= (ulong)baseAddr ? (nint)v : (nint)((long)v + bias);
+
+        ulong strtab = 0, symtab = 0, jmprel = 0, pltrelsz = 0, rela = 0, relasz = 0;
+        var dyn = (long*)(bias + (long)dynVaddr);
+        for (var i = 0; i < 1024; i++)
+        {
+            var tag = dyn[i * 2];
+            var val = (ulong)dyn[i * 2 + 1];
+            if (tag == 0) break;
+            switch (tag)
+            {
+                case DT_STRTAB: strtab = val; break;
+                case DT_SYMTAB: symtab = val; break;
+                case DT_JMPREL: jmprel = val; break;
+                case DT_PLTRELSZ: pltrelsz = val; break;
+                case DT_RELA: rela = val; break;
+                case DT_RELASZ: relasz = val; break;
+            }
+        }
+
+        if (strtab == 0 || symtab == 0)
+            return result;
+
+        var strBase = (byte*)Abs(strtab);
+        var symBase = (byte*)Abs(symtab);
+
+        void Scan(ulong table, ulong size)
+        {
+            if (table == 0 || size == 0) return;
+            var p = (byte*)Abs(table);
+            for (ulong off = 0; off + 24 <= size; off += 24)
+            {
+                var rOffset = *(ulong*)(p + off);
+                var info = *(ulong*)(p + off + 8);
+                var type = (uint)info;
+                var symIdx = (uint)(info >> 32);
+                if (symIdx == 0) continue;
+                if (type != R_AARCH64_JUMP_SLOT && type != R_AARCH64_GLOB_DAT && type != R_AARCH64_ABS64)
+                    continue;
+
+                var nameOff = *(uint*)(symBase + (ulong)symIdx * 24);
+                var name = (byte*)(strBase + nameOff);
+                if (name[0] != (byte)'e') continue; // lọc nhanh, tránh cấp phát string
+                if (Marshal.PtrToStringAnsi((nint)name) != symbol) continue;
+
+                result.Add((nint)(bias + (long)rOffset));
+            }
+        }
+
+        Scan(jmprel, pltrelsz);
+        Scan(rela, relasz);
+        return result;
     }
 
-    private static ulong FindBase(string lib)
+    private static bool WriteSlot(nint slotAddr, nint value)
     {
-        ulong best = 0;
+        var pageSize = (nint)Environment.SystemPageSize; // 4K hoặc 16K tuỳ máy
+        var page = slotAddr & ~(pageSize - 1);
+
+        var originalProt = GetProt(slotAddr);
+        if (originalProt < 0) originalProt = PROT_READ;
+
+        if (mprotect(page, (nuint)pageSize, PROT_READ | PROT_WRITE) != 0)
+        {
+            Logger.Error(nameof(GotHook), $"mprotect RW failed for 0x{slotAddr:X}");
+            return false;
+        }
+
+        *(nint*)slotAddr = value;
+
+        // Trả đúng quyền cũ (có thể vẫn là RW nếu không có RELRO) để không làm hỏng linker.
+        mprotect(page, (nuint)pageSize, originalProt);
+        return true;
+    }
+
+    /// <summary>Quyền hiện tại của vùng nhớ chứa addr (đọc từ /proc/self/maps), -1 nếu không rõ.</summary>
+    private static int GetProt(nint addr)
+    {
         foreach (var line in File.ReadLines("/proc/self/maps"))
         {
-            if (!line.EndsWith("/" + lib, StringComparison.Ordinal)) continue;
-            int dash = line.IndexOf('-');
-            if (dash < 0) continue;
-            if (ulong.TryParse(line.AsSpan(0, dash), NumberStyles.HexNumber, null, out var start)
-                && (best == 0 || start < best))
-                best = start;
+            var dash = line.IndexOf('-');
+            var sp = line.IndexOf(' ');
+            if (dash < 0 || sp < 0) continue;
+            if (!long.TryParse(line.AsSpan(0, dash), NumberStyles.HexNumber, null, out var start)) continue;
+            if (!long.TryParse(line.AsSpan(dash + 1, sp - dash - 1), NumberStyles.HexNumber, null, out var end)) continue;
+            if ((long)addr < start || (long)addr >= end) continue;
+
+            var perms = line.AsSpan(sp + 1, 3);
+            var prot = 0;
+            if (perms[0] == 'r') prot |= PROT_READ;
+            if (perms[1] == 'w') prot |= PROT_WRITE;
+            if (perms[2] == 'x') prot |= PROT_EXEC;
+            return prot;
         }
-        return best;
+        return -1;
+    }
+
+    private static bool TryFindModule(string libName, out nint baseAddr)
+    {
+        baseAddr = nint.Zero;
+        var suffix = "/" + libName;
+        foreach (var line in File.ReadLines("/proc/self/maps"))
+        {
+            if (!line.EndsWith(suffix, StringComparison.Ordinal)) continue;
+
+            var parts = line.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+            if (parts.Length < 6) continue;
+            // mapping đầu tiên (offset 0) là base của ELF
+            if (!long.TryParse(parts[2], NumberStyles.HexNumber, null, out var fileOffset) || fileOffset != 0)
+                continue;
+
+            var dash = parts[0].IndexOf('-');
+            if (dash < 0) continue;
+            if (long.TryParse(parts[0].AsSpan(0, dash), NumberStyles.HexNumber, null, out var start))
+            {
+                baseAddr = (nint)start;
+                return true;
+            }
+        }
+        return false;
     }
 }
