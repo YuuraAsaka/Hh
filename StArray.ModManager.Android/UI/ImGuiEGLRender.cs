@@ -108,10 +108,26 @@ public sealed unsafe class ImGuiEGLRenderer : IImGuiRenderer
     private static bool TryInstallGotHook()
     {
         var detour = (IntPtr)(delegate* unmanaged[Cdecl]<IntPtr, IntPtr, int>)&GotEglSwapBuffers;
-        if (!GotHook.TryHook("libunity.so", "eglSwapBuffers", detour, out var original))
-            return false;
-        s_gotOriginal = (delegate* unmanaged[Cdecl]<IntPtr, IntPtr, int>)original;
-        return true;
+
+        // 1) Slot import trong PLT/GOT của libunity.so
+        if (GotHook.TryHook("libunity.so", "eglSwapBuffers", detour, out var original))
+        {
+            s_gotOriginal = (delegate* unmanaged[Cdecl]<IntPtr, IntPtr, int>)original;
+            return true;
+        }
+
+        // 2) Unity tự dlsym rồi cất con trỏ vào bảng hàm: quét .data/.bss của libunity.so.
+        var target = HookHelper.GetFunction("libEGL.so", "eglSwapBuffers");
+        if (target != IntPtr.Zero)
+        {
+            // Phải có original TRƯỚC khi thay con trỏ, vì detour có thể được gọi ngay lập tức.
+            s_gotOriginal = (delegate* unmanaged[Cdecl]<IntPtr, IntPtr, int>)target;
+            if (GotHook.TryHookPointers("libunity.so", target, detour, out _))
+                return true;
+            s_gotOriginal = null;
+        }
+
+        return false;
     }
 
     private static int CallOriginal(IntPtr display, IntPtr surface)
