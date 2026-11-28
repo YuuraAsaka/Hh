@@ -146,6 +146,36 @@ public static class Dobby
         return false;
     }
 
+    [DllImport(Lib, EntryPoint = "modmanager_dobby_hook_chain", CallingConvention = CallingConvention.Cdecl)]
+    private static extern int InstallNativeHookChain(nint address, nint replace, out nint origin, out int mode);
+
+    /// <summary>
+    /// Hook an toàn khi hàm đã bị lib khác inline-hook (vd. Mod_Menu): thay vì relocate lệnh đã bị patch,
+    /// native sẽ hoán literal đích nhảy của bên kia. Trả false nếu libmodmanager.so là bản cũ chưa có
+    /// export này (khi đó caller nên dùng Hook thường) hoặc hook thất bại.
+    /// </summary>
+    public static bool TryHookChainSafe(nint address, nint replace, out nint origin, out bool chainSwapped)
+    {
+        origin = nint.Zero;
+        chainSwapped = false;
+        try
+        {
+            var rc = InstallNativeHookChain(address, replace, out origin, out var mode);
+            if (rc != 0 || origin == nint.Zero)
+            {
+                origin = nint.Zero;
+                return false;
+            }
+            chainSwapped = mode == 1;
+            return true;
+        }
+        catch (EntryPointNotFoundException)
+        {
+            Logger.Warn(nameof(Dobby), "libmodmanager.so has no modmanager_dobby_hook_chain (old build)");
+            return false;
+        }
+    }
+
     /// <summary>获取 C# Hook 链的层数。</summary>
     public static int GetLayerCount(nint address)
     {
