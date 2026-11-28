@@ -1,4 +1,5 @@
 using System.Numerics;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using ImGuiNET;
 using OpenTK.Graphics.Egl;
@@ -75,8 +76,23 @@ public sealed unsafe class ImGuiEGLRenderer : IImGuiRenderer
     private bool InstallInstance()
     {
         HookHelper.Instance = new DobbyHook();
-        EglHooks.InstallHooks();
-        EglHooks.OnEglSwapBuffers = OnSwapBuffers;
+
+        // 优先用 GOT hook：只改 libunity.so 里的 eglSwapBuffers 导入槽，
+        // 不改 libEGL 函数体，不会与 Mod_Menu 对同一函数的 inline hook 互相覆盖。
+        IntPtr detour = (IntPtr)(delegate* unmanaged[Cdecl]<IntPtr, IntPtr, int>)&GotSwapDetour;
+        if (GotHook.TryHook("libunity.so", "eglSwapBuffers", detour,
+                out var orig, out var patched, out var err))
+        {
+            s_gotOriginal = orig;
+            Logger.Info(nameof(ImGuiEGLRenderer),
+                $"GOT hook installed: libunity.so eglSwapBuffers slots={patched} original=0x{orig:X}");
+        }
+        else
+        {
+            Logger.Warn(nameof(ImGuiEGLRenderer), $"GOT hook failed ({err}); falling back to inline hook");
+            EglHooks.InstallHooks();
+            EglHooks.OnEglSwapBuffers = OnSwapBuffers;
+        }
 
 
 
@@ -89,11 +105,39 @@ public sealed unsafe class ImGuiEGLRenderer : IImGuiRenderer
         return true;
     }
 
+    // ── GOT hook 入口 / 原函数调用 ──
+    private static IntPtr s_gotOriginal;
+
+    [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
+    private static int GotSwapDetour(IntPtr display, IntPtr surface) => OnSwapBuffers(display, surface);
+
+    private static int CallOriginal(IntPtr display, IntPtr surface)
+    {
+        if (s_gotOriginal != IntPtr.Zero)
+            return ((delegate* unmanaged[Cdecl]<IntPtr, IntPtr, int>)s_gotOriginal)(display, surface);
+        return EglHooks.HookEglSwapBuffersOriginal(display, surface);
+    }
+
     // ── 防护状态：只在 Unity 渲染线程 + 初始化时的 EGL context 上绘制 ──
     [ThreadStatic] private static bool t_inHook;   // 防重入（hook 链回调到自己）
     private IntPtr _ctx;                            // 初始化时的 EGL context
     private int _renderThread = -1;                 // 初始化时的托管线程 id
     private static int s_diagCount;                 // 诊断日志限流
+    private static long s_frame;                    // 帧计数（心跳日志用）
+    private static int s_dbgMode;                   // 0=正常 1=直通 2=只构建不绘制
+
+    /// <summary>调试开关：在 /sdcard/ModManager/ 下放空文件即可切换，无需重新编译。</summary>
+    private static int ReadDbgMode()
+    {
+        const string dir = "/storage/emulated/0/ModManager/";
+        try
+        {
+            if (File.Exists(dir + "dbg_passthrough")) return 1; // 仅调用原函数
+            if (File.Exists(dir + "dbg_norender")) return 2;    // 构建 ImGui 帧但不 RenderDrawData
+        }
+        catch { }
+        return 0;
+    }
 
     public static int OnSwapBuffers(IntPtr display, IntPtr surface)
     {
@@ -101,13 +145,24 @@ public sealed unsafe class ImGuiEGLRenderer : IImGuiRenderer
 
         // 1) 重入保护：hook 链（例如另一个 mod 也 hook 了 eglSwapBuffers）回调到本函数时直接放行
         if (t_inHook)
-            return EglHooks.HookEglSwapBuffersOriginal(display, surface);
+            return CallOriginal(display, surface);
 
         t_inHook = true;
         try
         {
             var ctx = Egl.GetCurrentContext();
             var tid = Environment.CurrentManagedThreadId;
+
+            // 心跳：每 120 帧一条。若某时刻之后心跳不再出现，说明 hook 链被切断（本函数不再被调用）
+            s_frame++;
+            if (s_frame % 120 == 1)
+            {
+                s_dbgMode = ReadDbgMode();
+                Logger.Info(nameof(ImGuiEGLRenderer),
+                    $"heartbeat frames={s_frame} tid={tid} ctx=0x{ctx:X} mode={s_dbgMode}");
+            }
+            if (s_dbgMode == 1)
+                return CallOriginal(display, surface);
 
             if (s_diagCount < 6)
             {
@@ -118,11 +173,11 @@ public sealed unsafe class ImGuiEGLRenderer : IImGuiRenderer
 
             // 2) 没有当前 context（例如 Chromium/WebView 的非 GL 线程）→ 不碰 GL
             if (ctx == IntPtr.Zero)
-                return EglHooks.HookEglSwapBuffersOriginal(display, surface);
+                return CallOriginal(display, surface);
 
             // 3) 已初始化后：只允许同一线程绘制；其它线程（WebView 等）一律放行
             if (self._initialized && tid != self._renderThread)
-                return EglHooks.HookEglSwapBuffersOriginal(display, surface);
+                return CallOriginal(display, surface);
 
             // 4) 同一线程但 context 变了（Unity 重建 GL context）→ 重建 backend 的 GL 资源
             if (self._initialized && ctx != self._ctx)
@@ -140,14 +195,14 @@ public sealed unsafe class ImGuiEGLRenderer : IImGuiRenderer
                 !Egl.QuerySurface(display, surface, Egl.HEIGHT, out var height) ||
                 width <= 0 || height <= 0)
             {
-                return EglHooks.HookEglSwapBuffersOriginal(display, surface);
+                return CallOriginal(display, surface);
             }
 
             if (!self._initialized)
             {
                 self.InitImGui(display, surface);
                 if (!self._initialized)
-                    return EglHooks.HookEglSwapBuffersOriginal(display, surface);
+                    return CallOriginal(display, surface);
                 self._ctx = ctx;
                 self._renderThread = tid;
             }
@@ -168,7 +223,8 @@ public sealed unsafe class ImGuiEGLRenderer : IImGuiRenderer
             StArray.ModManager.Android.Native.AndroidJavaInputBridge.UpdateCaptureState();
 
             ImGui.Render();
-            ImGuiImplOpenGL3.RenderDrawData((IntPtr)ImGui.GetDrawData().NativePtr);
+            if (s_dbgMode != 2)
+                ImGuiImplOpenGL3.RenderDrawData((IntPtr)ImGui.GetDrawData().NativePtr);
 
             var err = Egl.GetError();
             if (err != ErrorCode.SUCCESS)
@@ -183,7 +239,7 @@ public sealed unsafe class ImGuiEGLRenderer : IImGuiRenderer
             t_inHook = false;
         }
 
-        return EglHooks.HookEglSwapBuffersOriginal(display, surface);
+        return CallOriginal(display, surface);
     }
 
     private void InitImGui(IntPtr display, IntPtr surface)
