@@ -89,22 +89,56 @@ public sealed unsafe class ImGuiEGLRenderer : IImGuiRenderer
         return true;
     }
 
+    // ── 防护状态：只在 Unity 渲染线程 + 初始化时的 EGL context 上绘制 ──
+    [ThreadStatic] private static bool t_inHook;   // 防重入（hook 链回调到自己）
+    private IntPtr _ctx;                            // 初始化时的 EGL context
+    private int _renderThread = -1;                 // 初始化时的托管线程 id
+    private static int s_diagCount;                 // 诊断日志限流
+
     public static int OnSwapBuffers(IntPtr display, IntPtr surface)
     {
         var self = s_instance!;
+
+        // 1) 重入保护：hook 链（例如另一个 mod 也 hook 了 eglSwapBuffers）回调到本函数时直接放行
+        if (t_inHook)
+            return EglHooks.HookEglSwapBuffersOriginal(display, surface);
+
+        t_inHook = true;
         try
         {
-            // 检查 surface 是否仍然有效
-            Egl.GetError(); // 清除之前的错误
+            var ctx = Egl.GetCurrentContext();
+            var tid = Environment.CurrentManagedThreadId;
 
-            // 使用 EGL 查询 surface 尺寸
-            if (!Egl.QuerySurface(display, surface, Egl.WIDTH, out var width) ||
-                !Egl.QuerySurface(display, surface, Egl.HEIGHT, out var height))
+            if (s_diagCount < 6)
             {
-                return EglHooks.HookEglSwapBuffersOriginal(display, surface);
+                s_diagCount++;
+                Logger.Info(nameof(ImGuiEGLRenderer),
+                    $"swap #{s_diagCount} tid={tid} ctx=0x{ctx:X} surface=0x{surface:X} init={self._initialized}");
             }
 
-            if (width <= 0 || height <= 0)
+            // 2) 没有当前 context（例如 Chromium/WebView 的非 GL 线程）→ 不碰 GL
+            if (ctx == IntPtr.Zero)
+                return EglHooks.HookEglSwapBuffersOriginal(display, surface);
+
+            // 3) 已初始化后：只允许同一线程绘制；其它线程（WebView 等）一律放行
+            if (self._initialized && tid != self._renderThread)
+                return EglHooks.HookEglSwapBuffersOriginal(display, surface);
+
+            // 4) 同一线程但 context 变了（Unity 重建 GL context）→ 重建 backend 的 GL 资源
+            if (self._initialized && ctx != self._ctx)
+            {
+                Logger.Warn(nameof(ImGuiEGLRenderer),
+                    $"EGL context changed 0x{self._ctx:X} -> 0x{ctx:X}, recreating GL objects");
+                ImGuiImplOpenGL3.Shutdown();
+                ImGuiImplOpenGL3.Init();
+                self._ctx = ctx;
+            }
+
+            Egl.GetError(); // 清除之前的错误
+
+            if (!Egl.QuerySurface(display, surface, Egl.WIDTH, out var width) ||
+                !Egl.QuerySurface(display, surface, Egl.HEIGHT, out var height) ||
+                width <= 0 || height <= 0)
             {
                 return EglHooks.HookEglSwapBuffersOriginal(display, surface);
             }
@@ -112,9 +146,12 @@ public sealed unsafe class ImGuiEGLRenderer : IImGuiRenderer
             if (!self._initialized)
             {
                 self.InitImGui(display, surface);
+                if (!self._initialized)
+                    return EglHooks.HookEglSwapBuffersOriginal(display, surface);
+                self._ctx = ctx;
+                self._renderThread = tid;
             }
 
-            // 使用官方 backend 的 NewFrame
             ImGuiImplOpenGL3.NewFrame();
             ImGuiImplAndroid.NewFrame();
 
@@ -125,25 +162,25 @@ public sealed unsafe class ImGuiEGLRenderer : IImGuiRenderer
             ImGuiInputHandler.ApplyTouchScroll();
             ImGui.NewFrame();
 
-            // 构建 UI
             self.BuildUI();
             ImGuiInputHandler.UpdateTouchScrollState();
             ImGuiInputHandler.UpdateIme();
             StArray.ModManager.Android.Native.AndroidJavaInputBridge.UpdateCaptureState();
-            // 渲染
+
             ImGui.Render();
             ImGuiImplOpenGL3.RenderDrawData((IntPtr)ImGui.GetDrawData().NativePtr);
 
-            // 渲染后检查 surface 是否已被废弃
             var err = Egl.GetError();
             if (err != ErrorCode.SUCCESS)
-            {
                 Logger.Warn(nameof(ImGuiEGLRenderer), $"EGL error after render: 0x{err:X}");
-            }
         }
         catch (Exception ex)
         {
             Logger.Error(nameof(ImGuiEGLRenderer), $"OnSwapBuffers error: {ex}");
+        }
+        finally
+        {
+            t_inHook = false;
         }
 
         return EglHooks.HookEglSwapBuffersOriginal(display, surface);
